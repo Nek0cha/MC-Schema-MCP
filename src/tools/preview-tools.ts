@@ -4,6 +4,7 @@ import type { Vec3 } from '../core/types.js';
 import { AssetStore } from '../preview/assets/asset-store.js';
 import type { ViewPreset } from '../preview/client/camera-presets.js';
 import { ViewRenderer, type BrowserLauncher } from '../preview/render-view.js';
+import { findBlocks, parseHighlightPattern } from '../preview/highlight.js';
 import { PreviewServer } from '../preview/server.js';
 import { textResult, type ToolImageResult, type ToolTextResult } from './result.js';
 
@@ -68,8 +69,20 @@ export async function previewBuildHandler(
 
 export interface RenderViewArgs {
   view?: ViewPreset;
+  /** Several views in one call; one image each. Use instead of `view`. */
+  views?: ViewPreset[];
   focus?: { from: Vec3; to: Vec3 };
   clipY?: number;
+  /** Do not draw blocks below this Y. */
+  clipMinY?: number;
+  /** Draw only the blocks inside `focus`, so its sides show cross-sections. */
+  cut?: boolean;
+  /** Block patterns to mark with magenta boxes that show through walls. */
+  highlight?: string[];
+  /** Bounding box, ground grid, coordinate labels and a north arrow. */
+  grid?: boolean;
+  /** Ambient occlusion shading (default true). */
+  ao?: boolean;
   width?: number;
   height?: number;
   ortho?: boolean;
@@ -78,6 +91,8 @@ export interface RenderViewArgs {
   project?: string;
 }
 
+/** Most views one renderView call takes. */
+export const MAX_VIEWS = 4;
 const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 800;
 const MAX_WIDTH = 1920;
@@ -118,38 +133,72 @@ export async function renderViewHandler(
   if (!project) throw new Error(`Project "${args.project}" does not exist.`);
   const bounds = project.getBoundingBox();
   if (!bounds) throw new Error(`Project "${project.name}" has no blocks to render.`);
+  if (args.view && args.views) throw new Error('Give either view or views, not both.');
+  const views = args.views ?? [args.view ?? 'iso_se'];
+  if (views.length === 0 || views.length > MAX_VIEWS) throw new Error(`views takes 1 to ${MAX_VIEWS} presets.`);
+  if (args.cut && !args.focus) throw new Error('cut needs a focus box: it draws only the blocks inside it.');
+  const matchers = (args.highlight ?? []).map(parseHighlightPattern);
 
   const { server, port } = await ensureServer(manager, state);
   const assetOutcome = await waitForAssets(server, assetWaitMs);
 
-  const view = args.view ?? 'iso_se';
-  const query = new URLSearchParams({ project: project.name, view, ui: '0' });
+  const query = new URLSearchParams({ project: project.name, ui: '0' });
   let focusText = 'whole project';
   let shownBounds = bounds;
+  let focusBox: { min: [number, number, number]; max: [number, number, number] } | undefined;
   if (args.focus) {
     const { from, to } = args.focus;
     const min = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), z: Math.min(from.z, to.z) };
     const max = { x: Math.max(from.x, to.x), y: Math.max(from.y, to.y), z: Math.max(from.z, to.z) };
     query.set('focus', `${min.x},${min.y},${min.z},${max.x},${max.y},${max.z}`);
     shownBounds = { min, max };
-    focusText = 'focus box';
+    focusBox = { min: [min.x, min.y, min.z], max: [max.x, max.y, max.z] };
+    focusText = args.cut ? 'cut to the focus box' : 'focus box';
   }
+  if (args.cut) query.set('cut', '1');
   if (args.clipY !== undefined) query.set('clipY', String(args.clipY));
+  if (args.clipMinY !== undefined) query.set('clipMinY', String(args.clipMinY));
   if (args.ortho) query.set('ortho', '1');
   if (args.markers === false) query.set('markers', '0');
+  if (args.grid) query.set('grid', '1');
+  if (args.ao === false) query.set('ao', '0');
+  for (const h of args.highlight ?? []) query.append('highlight', h);
 
   const size = {
     width: clampSize(args.width, DEFAULT_WIDTH, MAX_WIDTH),
     height: clampSize(args.height, DEFAULT_HEIGHT, MAX_HEIGHT)
   };
-  const { png } = await state.renderer.render(`http://127.0.0.1:${port}/?${query.toString()}`, size);
+  const images: ToolImageResult['content'] = [];
+  for (const view of views) {
+    query.set('view', view);
+    const { png } = await state.renderer.render(`http://127.0.0.1:${port}/?${query.toString()}`, size);
+    images.push({ type: 'image', data: png.toString('base64'), mimeType: 'image/png' });
+  }
 
   const assets = server.assets;
+  const viewText = views
+    .map((v, i) => `${views.length > 1 ? `${i + 1}) ` : ''}${v}${args.ortho && v === 'top' ? ' (orthographic)' : ''}`)
+    .join(', ');
+  const cuts: string[] = [];
+  if (args.clipMinY !== undefined) cuts.push(`below Y=${args.clipMinY} (clipMinY ${args.clipMinY})`);
+  if (args.clipY !== undefined) cuts.push(`above Y=${args.clipY} (clipY ${args.clipY})`);
   const lines = [
-    `View ${view}${args.ortho && view === 'top' ? ' (orthographic)' : ''} of project "${project.name}", ${focusText} ${fmt(shownBounds.min)} to ${fmt(shownBounds.max)}.`,
-    args.clipY !== undefined ? `Blocks above Y=${args.clipY} are hidden (clipY ${args.clipY}).` : 'No height cut.',
-    `Image ${size.width}x${size.height}.`
+    `${views.length > 1 ? 'Views' : 'View'} ${viewText} of project "${project.name}", ${focusText} ${fmt(shownBounds.min)} to ${fmt(shownBounds.max)}.`,
+    cuts.length > 0 ? `Blocks ${cuts.join(' and ')} are hidden.` : 'No height cut.',
+    `Image ${size.width}x${size.height}${views.length > 1 ? ' each' : ''}.`
   ];
+  if (matchers.length > 0) {
+    const found = findBlocks(project, matchers, focusBox);
+    lines.push(
+      found.total === 0
+        ? `Highlight ${args.highlight!.join(', ')}: no matching blocks${focusBox ? ' in the focus box' : ''}.`
+        : `Highlight ${args.highlight!.join(', ')}: ${found.total} blocks, outlined in magenta and visible through walls.`
+    );
+  }
+  if (args.grid) {
+    lines.push('Grid: white box = bounds; labels x../z../y.. name the block coordinate at each grid line; the red N arrow (top right) points north (-Z).');
+  }
+  if (args.ao === false) lines.push('Ambient occlusion is off.');
   if (assetOutcome === 'ready') {
     lines.push(`Assets: Minecraft ${assets.version} textures.`);
     const unresolved = server.unresolvedIds(project);
@@ -161,10 +210,5 @@ export async function renderViewHandler(
   } else {
     lines.push('Assets: the texture download is still running; blocks are drawn in fallback colors. Try again in a minute.');
   }
-  return {
-    content: [
-      { type: 'image', data: png.toString('base64'), mimeType: 'image/png' },
-      { type: 'text', text: lines.join('\n') }
-    ]
-  };
+  return { content: [...images, { type: 'text', text: lines.join('\n') }] };
 }

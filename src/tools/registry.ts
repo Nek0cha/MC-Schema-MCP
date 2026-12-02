@@ -4,7 +4,7 @@ import { setBlockHandler, setBlocksHandler } from './block-tools.js';
 import { batchHandler, MAX_BATCH_OPERATIONS } from './batch-tool.js';
 import { getBuildInfoHandler, exportSchematicHandler } from './info-tools.js';
 import { VIEW_PRESETS, type ViewPreset } from '../preview/client/camera-presets.js';
-import { previewBuildHandler, renderViewHandler, type PreviewServerState } from './preview-tools.js';
+import { MAX_VIEWS, previewBuildHandler, renderViewHandler, type PreviewServerState } from './preview-tools.js';
 import {
   createProjectHandler,
   deleteProjectHandler,
@@ -521,14 +521,41 @@ export function buildToolDefs(): ToolDef[] {
         'so an iso_* view looks into the rooms. Blocks use the real Minecraft textures when they are cached ' +
         '(otherwise plain colors); ids that do not resolve are drawn as a magenta/black checker and listed in the text. ' +
         'Views: top (north up), iso_ne/iso_nw/iso_se/iso_sw (45 degrees, seen from that corner), north/south/east/west ' +
-        '(horizontal, seen from that side). The first call may take a while if the textures still have to be downloaded.',
+        '(horizontal, seen from that side). Pass `views` to get several angles in one call. `grid` adds coordinate labels ' +
+        'and a north arrow; `highlight` outlines chosen blocks through walls; `clipMinY` + `clipY` isolate one floor; ' +
+        '`cut` with `focus` gives a cross-section. The first call may take a while if the textures still have to be downloaded.',
       inputShape: () => ({
         view: z.enum(VIEW_PRESETS as unknown as [ViewPreset, ...ViewPreset[]]).optional().describe('Default iso_se.'),
+        views: z
+          .array(z.enum(VIEW_PRESETS as unknown as [ViewPreset, ...ViewPreset[]]))
+          .min(1)
+          .max(MAX_VIEWS)
+          .optional()
+          .describe(`Up to ${MAX_VIEWS} views in one call, one image each (e.g. ["iso_se", "iso_nw"]). Use instead of view.`),
         focus: z
           .object({ from: z.object(vec3Shape()), to: z.object(vec3Shape()) })
           .optional()
           .describe('Box to frame. Omit for the whole project.'),
         clipY: z.number().int().optional().describe('Do not draw blocks above this Y.'),
+        clipMinY: z
+          .number()
+          .int()
+          .optional()
+          .describe('Do not draw blocks below this Y. With clipY, shows one floor: clipMinY = floor, clipY = just under the ceiling.'),
+        cut: z
+          .boolean()
+          .optional()
+          .describe('Draw only the blocks inside focus, so its sides become cross-sections (a vertical cut through a building).'),
+        highlight: z
+          .array(z.string())
+          .max(10)
+          .optional()
+          .describe('Blocks to outline in magenta, visible through walls, e.g. ["*_lantern", "oak_stairs[half=top]"]. The text says how many matched.'),
+        grid: z
+          .boolean()
+          .optional()
+          .describe('Add the bounding box, a ground grid, coordinate labels and a north arrow, to read positions off the image.'),
+        ao: z.boolean().optional().describe('Ambient occlusion (darkened corners). Default true.'),
         width: z.number().int().min(64).max(1920).optional().describe('Default 1280.'),
         height: z.number().int().min(64).max(1200).optional().describe('Default 800.'),
         ortho: z.boolean().optional().describe('Orthographic projection; only used with view "top".'),
