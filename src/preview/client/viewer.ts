@@ -13,6 +13,7 @@ import { decodeChunks } from '../chunk-codec.js';
 import { Atlas, MISSING_TEXTURE } from './atlas.js';
 import { presetPose, VIEW_PRESETS, type ViewPreset } from './camera-presets.js';
 import type { ClipBox, MeshBuffers } from './mesher.js';
+import { walkDelta, walkKeyOf, walkSpeed, type WalkKeys } from './walk.js';
 import type { MeshedMessage, PaletteEntryMessage, ToWorker } from './worker-protocol.js';
 
 declare global {
@@ -1252,6 +1253,36 @@ function setAo(on: boolean): void {
   remeshForClip();
 }
 
+const walkKeys: WalkKeys = { forward: false, back: false, left: false, right: false, up: false, down: false };
+let walkFast = false;
+
+function stopWalking(): void {
+  for (const k of Object.keys(walkKeys) as (keyof WalkKeys)[]) walkKeys[k] = false;
+  walkFast = false;
+}
+
+/** Moves the camera and the orbit target together while WASD/Q/E are held. */
+function walkStep(dt: number): void {
+  if (!controls || !Object.values(walkKeys).some(Boolean)) return;
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  const reach =
+    camera instanceof THREE.OrthographicCamera
+      ? (camera.top - camera.bottom) / camera.zoom
+      : camera.position.distanceTo(controls.target);
+  const [dx, dy, dz] = walkDelta(
+    [dir.x, dir.y, dir.z],
+    [camera.up.x, camera.up.y, camera.up.z],
+    walkKeys,
+    walkSpeed(reach, walkFast) * dt
+  );
+  if (dx === 0 && dy === 0 && dz === 0) return;
+  const d = new THREE.Vector3(dx, dy, dz);
+  camera.position.add(d);
+  controls.target.add(d);
+  controls.update();
+  needsRender = true;
+}
+
 function setupControls(): void {
   el<HTMLInputElement>('gridToggle').checked = gridOn;
   el<HTMLInputElement>('gridToggle').addEventListener('change', (e) => setGrid((e.target as HTMLInputElement).checked));
@@ -1268,6 +1299,13 @@ function setupControls(): void {
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Shift') walkFast = true;
+    const walk = walkKeyOf(e.code);
+    if (walk) {
+      e.preventDefault();
+      walkKeys[walk] = true;
+      return;
+    }
     const b = clipBounds;
     if (e.key >= '1' && e.key <= '9') {
       applyView(VIEW_PRESETS[Number(e.key) - 1]);
@@ -1277,7 +1315,7 @@ function setupControls(): void {
       el('ortho').click();
     } else if (e.key === 'g' || e.key === 'G') {
       setGrid(!gridOn);
-    } else if (e.key === 'a' || e.key === 'A') {
+    } else if (e.key === 'l' || e.key === 'L') {
       setAo(!aoOn);
     } else if (e.key === 'm' || e.key === 'M') {
       el<HTMLInputElement>('markersToggle').click();
@@ -1298,6 +1336,18 @@ function setupControls(): void {
       clearSelection();
       toggleHelp(false);
     }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.key === 'Shift') walkFast = false;
+    const walk = walkKeyOf(e.code);
+    if (walk) walkKeys[walk] = false;
+  });
+  // Key-ups are lost while the window is unfocused; stop instead of walking forever.
+  window.addEventListener('blur', stopWalking);
+  // Focusing a text box (H) stops walking too: its key-ups still arrive, but new key-downs are typing.
+  window.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (t instanceof HTMLInputElement && (t.type === 'text' || t.type === 'number')) stopWalking();
   });
 }
 
@@ -1324,7 +1374,10 @@ async function main(): Promise<void> {
   setupPicking();
   startWorkers();
   window.addEventListener('resize', resize);
-  const loop = () => {
+  let lastFrame = performance.now();
+  const loop = (now: number) => {
+    walkStep(Math.min(0.1, Math.max(0, (now - lastFrame) / 1000)));
+    lastFrame = now;
     if (renderFrame()) stats();
     requestAnimationFrame(loop);
   };

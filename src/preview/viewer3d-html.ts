@@ -64,7 +64,7 @@ export function buildViewer3dHtml(): string {
       <span id="highlightCount" class="muted"></span>
     </span>
     <label class="muted" title="Coordinate labels, bounding box and compass [G]"><input id="gridToggle" type="checkbox"> Grid</label>
-    <label class="muted" title="Ambient occlusion: darken corners [A]"><input id="aoToggle" type="checkbox" checked> Shade</label>
+    <label class="muted" title="Ambient occlusion: darken corners [L]"><input id="aoToggle" type="checkbox" checked> Shade</label>
     <label class="muted" title="Raid map markers [M]"><input id="markersToggle" type="checkbox" checked> Markers</label>
     <button id="shot" title="Save the view as PNG [P]">Save PNG</button>
     <button id="helpButton" title="Controls [?]">?</button>
@@ -82,12 +82,13 @@ export function buildViewer3dHtml(): string {
         <tr><td>Hover</td><td>coordinates and block state</td></tr>
         <tr><td>Click</td><td>copy "x, y, z"</td></tr>
         <tr><td><kbd>Shift</kbd> + click twice</td><td>select a box: shows its size and copies {"from", "to"} for the build tools</td></tr>
+        <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / <kbd>Q</kbd> <kbd>E</kbd></td><td>move forward, left, back, right / down, up (<kbd>Shift</kbd>: faster)</td></tr>
         <tr><td><kbd>1</kbd>-<kbd>9</kbd></td><td>view presets (top, iso_ne, iso_nw, iso_se, iso_sw, north, south, east, west)</td></tr>
         <tr><td><kbd>F</kbd></td><td>frame the build again</td></tr>
         <tr><td><kbd>O</kbd></td><td>orthographic top view</td></tr>
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>lower / raise the top cut (<kbd>Shift</kbd>: the bottom cut)</td></tr>
         <tr><td><kbd>H</kbd></td><td>type blocks to highlight</td></tr>
-        <tr><td><kbd>G</kbd> <kbd>A</kbd> <kbd>M</kbd></td><td>grid and compass / shading / markers</td></tr>
+        <tr><td><kbd>G</kbd> <kbd>L</kbd> <kbd>M</kbd></td><td>grid and compass / shading / markers</td></tr>
         <tr><td><kbd>P</kbd></td><td>save a PNG</td></tr>
         <tr><td><kbd>Esc</kbd></td><td>clear the selection, close this help</td></tr>
       </table>
