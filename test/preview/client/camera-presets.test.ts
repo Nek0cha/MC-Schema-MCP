@@ -73,4 +73,24 @@ describe('presetPose', () => {
       }
     }
   });
+
+  it.each(['top', 'iso_se', 'north'] as ViewPreset[])('%s frames the bounds tightly', (preset) => {
+    const fov = 50;
+    const aspect = 1.6;
+    const p = presetPose(preset, bounds, fov, aspect);
+    const { forward, right, up } = basis(p);
+    const t = Math.tan(((fov / 2) * Math.PI) / 180);
+    let fill = 0;
+    for (const x of [bounds.min.x, bounds.max.x + 1]) {
+      for (const y of [bounds.min.y, bounds.max.y + 1]) {
+        for (const z of [bounds.min.z, bounds.max.z + 1]) {
+          const d = sub([x, y, z], p.position);
+          const depth = dot(d, forward);
+          fill = Math.max(fill, Math.abs(dot(d, up) / depth) / t, Math.abs(dot(d, right) / depth) / (t * aspect));
+        }
+      }
+    }
+    // the farthest-out corner reaches at least 90% of the way to the frame edge
+    expect(fill).toBeGreaterThan(0.9);
+  });
 });

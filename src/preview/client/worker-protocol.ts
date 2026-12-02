@@ -3,7 +3,7 @@
  * Type-only imports, so the compiled worker has no runtime dependencies beyond mesher.js.
  */
 import type { BakedModel } from '../models/types.js';
-import type { MeshBuffers, Rect } from './mesher.js';
+import type { ClipBox, MeshBuffers, Rect } from './mesher.js';
 
 export interface PaletteEntryMessage {
   id: number;
@@ -30,7 +30,10 @@ export type ToWorker =
       cz: number;
       cells: Uint16Array;
       neighbors: Partial<Record<'north' | 'south' | 'east' | 'west' | 'up' | 'down', Uint16Array>>;
-      clipY: number | undefined;
+      /** The up to 26 surrounding chunks keyed "dx,dy,dz", for culling and ambient occlusion. */
+      around: Record<string, Uint16Array>;
+      clip: ClipBox | undefined;
+      ao: boolean;
     };
 
 export interface MeshedMessage {

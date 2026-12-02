@@ -74,9 +74,11 @@ Claude Code の MCP サーバー設定に以下を追加してください（`cl
 | `getBuildInfo` | - | アクティブプロジェクトのサイズ・バウンディングボックス・ブロック数集計を返す |
 | `exportSchematic` | - | アクティブプロジェクトを `./output/<projectName>.schem` に書き出し、書き出し先の絶対パスを返す |
 | `previewBuild` | - | アクティブプロジェクトをテクスチャ付きの3Dビューアで確認できるローカルサーバーを起動し、URLを返す（従来の2Dレイヤー表示は `/2d`） |
-| `renderView` | `view?, focus?: { from, to }, clipY?, width?, height?, ortho?, markers?, project?` | 3Dビューアをヘッドレスの Edge/Chrome で撮影し、PNG 画像で返す（AI が自分の建築物を確認するためのツール） |
+| `renderView` | `view?, views?, focus?: { from, to }, cut?, clipY?, clipMinY?, highlight?, grid?, ao?, width?, height?, ortho?, markers?, project?` | 3Dビューアをヘッドレスの Edge/Chrome で撮影し、PNG 画像で返す（AI が自分の建築物を確認するためのツール）。`views` で最大 4 視点を 1 回で撮る。`clipMinY`/`clipY` で 1 フロアだけ、`cut` で `focus` の範囲の断面、`highlight` で指定ブロックを壁越しに強調（件数もテキストで返す）、`grid` で座標ラベル・グリッド・方位を描く |
 
-3Dビューアは本家のブロックモデルとテクスチャで描きます。初回に client.jar（`MC_SCHEMA_ASSET_VERSION`、既定 `1.21.11`）をダウンロードして `MC_SCHEMA_CACHE_DIR`（既定 `./cache`）に必要な部分だけを展開します（再配布はしません）。オフラインなどで取得できないときは、ブロックごとの色で描きます。`renderView` には Microsoft Edge か Google Chrome が必要です。
+3Dビューアは本家のブロックモデルとテクスチャで描き、角の陰影（アンビエントオクルージョン）を付けます。ツールバーで Y の上下の範囲、ブロックの強調、グリッド、陰影、マーカーを切り替えられます。Shift を押しながら 2 回クリックすると範囲を選択し、大きさを表示して `{"from","to"}` をコピーします。`?` キーで操作の一覧を表示します（数字キーで視点、`[` `]` で断面、`P` で PNG 保存など）。
+
+初回に client.jar（`MC_SCHEMA_ASSET_VERSION`、既定 `1.21.11`）をダウンロードして `MC_SCHEMA_CACHE_DIR`（既定 `./cache`）に必要な部分だけを展開します（再配布はしません）。オフラインなどで取得できないときは、ブロックごとの色で描きます。`renderView` には Microsoft Edge か Google Chrome が必要です。
 
 **エクスポートの上限:** 1軸あたり32767ブロック、合計1,600万セル（バウンディングボックスの体積、疎に配置していても密なフォーマットとして書き出すため）。超えると `exportSchematic` はエラーを返します。
 

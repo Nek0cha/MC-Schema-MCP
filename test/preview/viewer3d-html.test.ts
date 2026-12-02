@@ -18,7 +18,7 @@ describe('buildViewer3dHtml', () => {
 
   it('links to the 2D viewer and has the elements the viewer script needs', () => {
     expect(html).toContain('href="/2d');
-    for (const id of ['canvas', 'presets', 'clip', 'tooltip', 'unresolved', 'assets', 'markersToggle']) {
+    for (const id of ['canvas', 'presets', 'clip', 'clipMin', 'clipLabel', 'tooltip', 'unresolved', 'assets', 'markersToggle', 'dims', 'highlight', 'highlightCount', 'gridToggle', 'aoToggle', 'shot', 'helpButton', 'help', 'compass']) {
       expect(html).toContain(`id="${id}"`);
     }
   });

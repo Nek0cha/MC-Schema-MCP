@@ -59,7 +59,7 @@ foundation -> shell (towers, then walls) -> carve interior with air
 | `saveTemplate` / `placeTemplate` / `listTemplates` / `deleteTemplate` | reuse a finished building across projects | the anchor is what lands on `at` |
 | `batch` | many operations in one call | validated up front; a runtime error stops it but keeps earlier operations; saved once |
 | `getBuildInfo` | bounding box + block counts | the only way to verify the footprint; also lists isolated panes/bars (see Common Mistakes) |
-| `renderView` | a PNG of the build from any preset view (`iso_*`, `top`, `north`...), optionally framed on a `focus` box and cut at `clipY` | the only way to actually see the build; see "Look, Then Fix" below |
+| `renderView` | PNGs of the build from preset views (`iso_*`, `top`, `north`...; `views` takes up to 4 at once), optionally framed on a `focus` box, cut with `clipMinY`/`clipY` or `cut`, with `highlight` and `grid` | the only way to actually see the build; see "Look, Then Fix" below |
 | `previewBuild` | URL of an interactive 3D viewer for a human (orbit, cut, hover for coordinates); `/2d` for layers | you cannot see it yourself, use `renderView` |
 | `exportSchematic` | writes `./output/<name>.schem` | fences, glass panes, iron bars and walls have their `north/south/east/west/up` connection properties auto-computed from neighbors at export time — don't set them by hand, they'll be overwritten |
 
@@ -90,11 +90,12 @@ Placing a whole district block by block takes thousands of calls and the convers
 
 You can see the build with `renderView`, so do not design blind. After every stage (shell, interior, roof, lighting), look and correct before going on:
 
-1. Overview: `renderView` with `view: "iso_se"`, then `iso_nw` (or another corner) so no side stays unseen. Judge the silhouette first: is it a recognisable shape, or a box?
+1. Overview: `renderView` with `views: ["iso_se", "iso_nw"]` (two images in one call) so no side stays unseen. Judge the silhouette first: is it a recognisable shape, or a box?
 2. Close-ups: `focus: { from, to }` around the part you doubt (a window row, a roof edge, an entrance). Use a small box so the textures are readable.
-3. Interiors: set `clipY` just under the roof or ceiling, and use an `iso_*` view to look into the rooms. Use `view: "top"` with `clipY` for a floor plan.
-4. Read the text next to the image. It lists block ids that did not resolve (they show as a magenta/black checker): fix the typo or the missing property instead of exporting them.
-5. Compare what you see with what you intended (floor height `H`, rhythm, accent lines). Fix with `fillBox`/`setBlocks`/`replaceInRegion`, then look again at the same view so the two images can be compared.
+3. Interiors: set `clipY` just under the ceiling (and `clipMinY` at the floor, to see one storey of a tall building), and use an `iso_*` view to look into the rooms. Use `view: "top"` with `ortho: true` and `grid: true` for a floor plan you can read coordinates off. For a vertical section, give a thin `focus` slice with `cut: true`.
+4. Placement checks: `highlight: ["*_lantern", "*_door"]` outlines those blocks through walls and the text gives the count, so you can tell if lights are missing or a door was overwritten. Add `grid: true` whenever you need to read a coordinate off the image.
+5. Read the text next to the image. It lists block ids that did not resolve (they show as a magenta/black checker): fix the typo or the missing property instead of exporting them.
+6. Compare what you see with what you intended (floor height `H`, rhythm, accent lines). Fix with `fillBox`/`setBlocks`/`replaceInRegion`, then look again at the same view so the two images can be compared.
 
 If the image is plain colors instead of textures, the texture download is not finished or failed (the text says which); the shapes are still right. `renderView` needs Microsoft Edge or Google Chrome on the machine.
 

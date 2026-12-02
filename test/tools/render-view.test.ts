@@ -227,6 +227,51 @@ describe('renderViewHandler', () => {
     expect(text).toMatch(/asset/i);
   });
 
+  it('renders one image per view and names them in order', async () => {
+    const result = await renderViewHandler(manager, state, { views: ['iso_se', 'iso_nw', 'top'] });
+    expect(result.content.filter((c) => c.type === 'image')).toHaveLength(3);
+    expect(rec.urls.map((u) => new URL(u).searchParams.get('view'))).toEqual(['iso_se', 'iso_nw', 'top']);
+    const text = (result.content[3] as { text: string }).text;
+    expect(text).toContain('1) iso_se, 2) iso_nw, 3) top');
+  });
+
+  it('passes the new display options in the url', async () => {
+    await renderViewHandler(manager, state, {
+      focus: { from: { x: 0, y: 0, z: 0 }, to: { x: 4, y: 3, z: 5 } },
+      cut: true,
+      clipMinY: 1,
+      clipY: 3,
+      grid: true,
+      ao: false,
+      highlight: ['stone', '*_lantern']
+    });
+    const params = new URL(rec.urls[0]).searchParams;
+    expect(params.get('cut')).toBe('1');
+    expect(params.get('clipMinY')).toBe('1');
+    expect(params.get('grid')).toBe('1');
+    expect(params.get('ao')).toBe('0');
+    expect(params.getAll('highlight')).toEqual(['stone', '*_lantern']);
+  });
+
+  it('reports highlight matches, cuts and the grid in the text', async () => {
+    const result = await renderViewHandler(manager, state, { highlight: ['stone'], clipMinY: 0, clipY: 2, grid: true });
+    const text = (result.content[1] as { text: string }).text;
+    expect(text).toContain('Highlight stone: 1 blocks');
+    expect(text).toContain('below Y=0');
+    expect(text).toContain('above Y=2');
+    expect(text).toContain('north');
+    const none = await renderViewHandler(manager, state, { highlight: ['*_lantern'] });
+    expect((none.content[1] as { text: string }).text).toContain('no matching blocks');
+  });
+
+  it('rejects conflicting or incomplete options before opening a browser', async () => {
+    await expect(renderViewHandler(manager, state, { view: 'top', views: ['iso_se'] })).rejects.toThrow(/either view or views/);
+    await expect(renderViewHandler(manager, state, { cut: true })).rejects.toThrow(/focus/);
+    await expect(renderViewHandler(manager, state, { highlight: ['[a=b]'] })).rejects.toThrow();
+    await expect(renderViewHandler(manager, state, { views: [] })).rejects.toThrow(/views/);
+    expect(rec.urls).toEqual([]);
+  });
+
   it('fails clearly for an unknown project and for an empty project', async () => {
     await expect(renderViewHandler(manager, state, { project: 'nope' })).rejects.toThrow(/nope/);
     manager.createProject('empty');

@@ -12,7 +12,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { decodeChunks } from '../chunk-codec.js';
 import { Atlas, MISSING_TEXTURE } from './atlas.js';
 import { presetPose, VIEW_PRESETS, type ViewPreset } from './camera-presets.js';
-import type { MeshBuffers } from './mesher.js';
+import type { ClipBox, MeshBuffers } from './mesher.js';
+import { walkDelta, walkKeyOf, walkSpeed, type WalkKeys } from './walk.js';
 import type { MeshedMessage, PaletteEntryMessage, ToWorker } from './worker-protocol.js';
 
 declare global {
@@ -23,7 +24,6 @@ declare global {
   }
 }
 
-type Face = 'north' | 'south' | 'east' | 'west' | 'up' | 'down';
 type Vec = { x: number; y: number; z: number };
 interface Bounds {
   min: Vec;
@@ -38,14 +38,6 @@ interface Status {
 }
 type MeshType = 'opaque' | 'cutout' | 'translucent';
 const MESH_TYPES: MeshType[] = ['opaque', 'cutout', 'translucent'];
-const NEIGHBOR_FACES: [Face, number, number, number][] = [
-  ['east', 1, 0, 0],
-  ['west', -1, 0, 0],
-  ['up', 0, 1, 0],
-  ['down', 0, -1, 0],
-  ['south', 0, 0, 1],
-  ['north', 0, 0, -1]
-];
 
 const params = new URLSearchParams(location.search);
 const projectParam = params.get('project');
@@ -56,7 +48,19 @@ const initialView = (VIEW_PRESETS as readonly string[]).includes(params.get('vie
   ? (params.get('view') as ViewPreset)
   : 'iso_se';
 const clipParam = params.get('clipY');
+const clipMinParam = params.get('clipMinY');
+/** cut=1: draw only the blocks inside the focus box, so its sides become cross-sections. */
+const cutParam = params.get('cut') === '1';
 const markersParam = params.get('markers') !== '0';
+const gridParam = params.get('grid') === '1';
+const aoParam = params.get('ao') !== '0';
+const highlightParams = params.getAll('highlight').filter((h) => h.trim() !== '');
+
+function intParam(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.round(n) : undefined;
+}
 
 if (!showUi) document.body.classList.add('no-ui');
 
@@ -103,7 +107,11 @@ scene.background = new THREE.Color(0x8fb4d9);
 const chunkGroup = new THREE.Group();
 /** Raid map markers (see the markers section). */
 const overlayGroup = new THREE.Group();
-scene.add(chunkGroup, overlayGroup);
+/** Highlighted blocks, the selection box, and the grid/labels. */
+const highlightGroup = new THREE.Group();
+const selectionGroup = new THREE.Group();
+const guideGroup = new THREE.Group();
+scene.add(chunkGroup, overlayGroup, highlightGroup, selectionGroup, guideGroup);
 
 const atlas = new Atlas();
 const atlasTexture = new THREE.CanvasTexture(atlas.canvas);
@@ -141,8 +149,11 @@ let paletteSize = 0;
 const entries: (PaletteEntryMessage | undefined)[] = [];
 const chunks = new Map<string, Uint16Array>();
 const dirty = new Set<string>();
-let clipY: number | undefined = clipParam !== null && clipParam !== '' ? Number(clipParam) : undefined;
-if (clipY !== undefined && !Number.isFinite(clipY)) clipY = undefined;
+/** Blocks above this Y are hidden. */
+let clipY: number | undefined = intParam(clipParam);
+/** Blocks below this Y are hidden. */
+let clipMinY: number | undefined = intParam(clipMinParam);
+let aoOn = aoParam;
 let texturesOn = false;
 
 const chunkKey = (cx: number, cy: number, cz: number) => `${cx},${cy},${cz}`;
@@ -189,11 +200,61 @@ function startWorkers(): void {
   }
 }
 
-/** Part of the clip height that decides what a chunk's mesh looks like: 'full', 'none' or the clip itself. */
-function clipClass(cy: number): string {
-  if (clipY === undefined || clipY >= cy * 16 + 16) return 'full';
-  if (clipY < cy * 16) return 'none';
-  return String(clipY);
+/** The box of blocks to draw (height cuts plus the focus box when cut=1), or undefined to draw everything. */
+function clipBox(): ClipBox | undefined {
+  const min: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const max: [number, number, number] = [Infinity, Infinity, Infinity];
+  if (cutParam) {
+    const f = parseFocusParam();
+    if (f) {
+      min[0] = f.min.x;
+      min[1] = f.min.y;
+      min[2] = f.min.z;
+      max[0] = f.max.x;
+      max[1] = f.max.y;
+      max[2] = f.max.z;
+    }
+  }
+  if (clipY !== undefined) max[1] = Math.min(max[1], clipY);
+  if (clipMinY !== undefined) min[1] = Math.max(min[1], clipMinY);
+  if (min.every((v) => v === -Infinity) && max.every((v) => v === Infinity)) return undefined;
+  return { min, max };
+}
+
+/**
+ * What a chunk's mesh depends on besides its cells: 'none' when the clip box
+ * misses the chunk, otherwise the clip box limited to the chunk plus the one
+ * block around it (cut faces and occlusion look one block outward), and the AO switch.
+ */
+function clipClass(cx: number, cy: number, cz: number): string {
+  const box = clipBox();
+  const ao = aoOn ? '' : '|noao';
+  if (!box) return 'full' + ao;
+  const lo = [cx * 16, cy * 16, cz * 16];
+  const parts: number[] = [];
+  let full = true;
+  for (let i = 0; i < 3; i++) {
+    if (box.max![i] < lo[i] || box.min![i] > lo[i] + 15) return 'none';
+    const a = Math.max(box.min![i], lo[i] - 1);
+    const b = Math.min(box.max![i], lo[i] + 16);
+    if (a !== lo[i] - 1 || b !== lo[i] + 16) full = false;
+    parts.push(a, b);
+  }
+  return (full ? 'full' : parts.join(',')) + ao;
+}
+
+function clipClassOf(key: string): string {
+  const { cx, cy, cz } = parseKey(key);
+  return clipClass(cx, cy, cz);
+}
+
+/** Re-meshes every chunk whose clip class or AO switch changed. */
+function remeshForClip(): void {
+  for (const key of chunks.keys()) {
+    const entry = meshes.get(key);
+    if (!entry || entry.built !== clipClassOf(key)) queueMesh(key);
+  }
+  dispatch();
 }
 
 function removeMeshes(key: string): void {
@@ -225,21 +286,38 @@ function dispatch(): void {
       const { cx, cy, cz } = parseKey(key);
       if (!cells) {
         removeMeshes(key);
-      } else if (clipClass(cy) === 'none') {
+      } else if (clipClass(cx, cy, cz) === 'none') {
         removeMeshes(key);
         latestSeq.delete(key);
         meshes.set(key, { built: 'none', meshes: {} });
       } else {
-        const neighbors: Partial<Record<Face, Uint16Array>> = {};
-        for (const [face, dx, dy, dz] of NEIGHBOR_FACES) {
-          const n = chunks.get(chunkKey(cx + dx, cy + dy, cz + dz));
-          if (n) neighbors[face] = n;
+        const around: Record<string, Uint16Array> = {};
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dz = -1; dz <= 1; dz++) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              const n = chunks.get(chunkKey(cx + dx, cy + dy, cz + dz));
+              if (n) around[`${dx},${dy},${dz}`] = n;
+            }
+          }
         }
         const seq = ++seqCounter;
         latestSeq.set(key, seq);
-        inFlight.set(seq, { key, built: clipClass(cy) });
+        inFlight.set(seq, { key, built: clipClass(cx, cy, cz) });
         p.busy = true;
-        p.worker.postMessage({ type: 'mesh', key, seq, cx, cy, cz, cells, neighbors, clipY } satisfies ToWorker);
+        p.worker.postMessage({
+          type: 'mesh',
+          key,
+          seq,
+          cx,
+          cy,
+          cz,
+          cells,
+          neighbors: {},
+          around,
+          clip: clipBox(),
+          ao: aoOn
+        } satisfies ToWorker);
         break;
       }
       key = undefined;
@@ -494,6 +572,15 @@ async function fetchChunks(): Promise<number> {
       chunks.set(key, r.cells);
     }
     queueMesh(key);
+    // Ambient occlusion and cut faces look into the surrounding chunks, so those need new meshes too.
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const k = chunkKey(r.cx + dx, r.cy + dy, r.cz + dz);
+          if (chunks.has(k)) queueMesh(k);
+        }
+      }
+    }
   }
   revision = newRevision;
   return records.length;
@@ -514,10 +601,15 @@ async function sync(): Promise<void> {
       await fetchChunks();
       await syncPaletteAndTextures();
       if (first) setupClip();
+      else if (JSON.stringify(clipBounds) !== JSON.stringify(next.bounds)) {
+        clipBounds = next.bounds;
+        updateClipUi();
+      }
+      await syncHighlight();
+      buildGuides();
       for (const key of chunks.keys()) {
-        const cy = parseKey(key).cy;
         const entry = meshes.get(key);
-        if (entry && entry.built !== clipClass(cy) && !pending.has(key)) queueMesh(key);
+        if (entry && entry.built !== clipClassOf(key) && !pending.has(key)) queueMesh(key);
       }
       dispatch();
     }
@@ -528,17 +620,27 @@ async function sync(): Promise<void> {
 
 // ---------------------------------------------------------------- camera
 
+function parseFocusParam(): Bounds | null {
+  if (!focusParam) return null;
+  const n = focusParam.split(',').map(Number);
+  if (n.length !== 6 || !n.every(Number.isFinite)) return null;
+  return {
+    min: { x: Math.min(n[0], n[3]), y: Math.min(n[1], n[4]), z: Math.min(n[2], n[5]) },
+    max: { x: Math.max(n[0], n[3]), y: Math.max(n[1], n[4]), z: Math.max(n[2], n[5]) }
+  };
+}
+
 function focusBounds(): Bounds | null {
-  if (focusParam) {
-    const n = focusParam.split(',').map(Number);
-    if (n.length === 6 && n.every(Number.isFinite)) {
-      return {
-        min: { x: Math.min(n[0], n[3]), y: Math.min(n[1], n[4]), z: Math.min(n[2], n[5]) },
-        max: { x: Math.max(n[0], n[3]), y: Math.max(n[1], n[4]), z: Math.max(n[2], n[5]) }
-      };
-    }
-  }
-  return status?.bounds ?? null;
+  return parseFocusParam() ?? status?.bounds ?? null;
+}
+
+/** The focus (or project) box limited to the height cuts: what is actually drawn. */
+function visibleBounds(): Bounds | null {
+  const full = focusBounds();
+  if (!full) return null;
+  const minY = clipMinY !== undefined ? Math.min(Math.max(full.min.y, clipMinY), full.max.y) : full.min.y;
+  const maxY = clipY !== undefined ? Math.max(Math.min(full.max.y, clipY), minY) : full.max.y;
+  return { min: { ...full.min, y: minY }, max: { ...full.max, y: maxY } };
 }
 
 function viewportSize(): { w: number; h: number } {
@@ -547,10 +649,18 @@ function viewportSize(): { w: number; h: number } {
 
 function applyView(preset: ViewPreset): void {
   currentView = preset;
-  const bounds = focusBounds() ?? { min: { x: 0, y: 0, z: 0 }, max: { x: 15, y: 15, z: 15 } };
+  const bounds = visibleBounds() ?? { min: { x: 0, y: 0, z: 0 }, max: { x: 15, y: 15, z: 15 } };
   const { w, h } = viewportSize();
   const aspect = w / h;
-  const pose = presetPose(preset, bounds, 50, aspect);
+  // Leave room for the coordinate labels around the box when the grid is on.
+  const pad = gridOn ? Math.max(2, Math.ceil(Math.max(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z) * 0.08)) : 0;
+  const framed = pad
+    ? {
+        min: { x: bounds.min.x - pad, y: bounds.min.y, z: bounds.min.z - pad },
+        max: { x: bounds.max.x + pad, y: bounds.max.y, z: bounds.max.z + pad }
+      }
+    : bounds;
+  const pose = presetPose(preset, framed, 50, aspect);
   const useOrtho = ortho && preset === 'top';
   const dist = Math.hypot(
     pose.position[0] - pose.target[0],
@@ -558,8 +668,8 @@ function applyView(preset: ViewPreset): void {
     pose.position[2] - pose.target[2]
   );
   if (useOrtho) {
-    const halfX = ((bounds.max.x + 1 - bounds.min.x) / 2) * 1.05;
-    const halfZ = ((bounds.max.z + 1 - bounds.min.z) / 2) * 1.05;
+    const halfX = ((framed.max.x + 1 - framed.min.x) / 2) * 1.05;
+    const halfZ = ((framed.max.z + 1 - framed.min.z) / 2) * 1.05;
     const halfH = Math.max(halfZ, halfX / aspect);
     camera = new THREE.OrthographicCamera(-halfH * aspect, halfH * aspect, halfH, -halfH, 0.1, dist * 40);
   } else {
@@ -599,6 +709,8 @@ function resize(): void {
 function renderFrame(): boolean {
   if (!renderer || !needsRender) return false;
   needsRender = false;
+  updateCompass();
+  updateGuideLabels();
   renderer.render(scene, camera);
   return true;
 }
@@ -608,6 +720,8 @@ function renderFrame(): boolean {
 function updateToolbar(): void {
   if (!status) return;
   el('projectName').textContent = status.project;
+  const b = status.bounds;
+  el('dims').textContent = b ? `${b.max.x - b.min.x + 1} x ${b.max.y - b.min.y + 1} x ${b.max.z - b.min.z + 1}` : 'empty';
   el('revision').textContent = String(status.revision);
   const assets = el('assets');
   const a = status.assets;
@@ -634,27 +748,52 @@ function updateUnresolved(): void {
   box.textContent = names.size > 0 ? `Unresolved block ids (drawn magenta): ${[...names].join(', ')}` : '';
 }
 
+let clipBounds: Bounds | null = null;
+
+function updateClipUi(): void {
+  const b = clipBounds;
+  if (!b) return;
+  const top = el<HTMLInputElement>('clip');
+  const bottom = el<HTMLInputElement>('clipMin');
+  for (const slider of [top, bottom]) {
+    slider.min = String(b.min.y);
+    slider.max = String(b.max.y);
+  }
+  top.value = String(clipY ?? b.max.y);
+  bottom.value = String(clipMinY ?? b.min.y);
+  const lo = clipMinY ?? b.min.y;
+  const hi = clipY ?? b.max.y;
+  el('clipLabel').textContent = clipY === undefined && clipMinY === undefined ? 'all' : lo === hi ? `${lo}` : `${lo}..${hi}`;
+}
+
+/** Sets the height cuts (undefined = no cut on that side) and re-meshes what changed. */
+function setClip(bottom: number | undefined, top: number | undefined): void {
+  const b = clipBounds;
+  if (b) {
+    if (top !== undefined) top = Math.min(Math.max(top, b.min.y), b.max.y);
+    if (bottom !== undefined) bottom = Math.min(Math.max(bottom, b.min.y), b.max.y);
+    if (top !== undefined && top >= b.max.y) top = undefined;
+    if (bottom !== undefined && bottom <= b.min.y) bottom = undefined;
+  }
+  if (top !== undefined && bottom !== undefined && bottom > top) {
+    if (bottom !== clipMinY) top = bottom;
+    else bottom = top;
+  }
+  clipY = top;
+  clipMinY = bottom;
+  updateClipUi();
+  remeshForClip();
+  buildGuides();
+}
+
 function setupClip(): void {
-  const slider = el<HTMLInputElement>('clip');
-  const bounds = status?.bounds;
-  if (!bounds) return;
-  slider.min = String(bounds.min.y);
-  slider.max = String(bounds.max.y);
-  const apply = (value: number | undefined) => {
-    clipY = value;
-    slider.value = String(value ?? bounds.max.y);
-    el('clipLabel').textContent = value === undefined ? 'off' : String(value);
-    for (const key of chunks.keys()) {
-      const entry = meshes.get(key);
-      if (!entry || entry.built !== clipClass(parseKey(key).cy)) queueMesh(key);
-    }
-    dispatch();
-  };
-  slider.addEventListener('input', () => {
-    const v = Number(slider.value);
-    apply(v >= bounds.max.y ? undefined : v);
-  });
-  apply(clipY !== undefined && clipY >= bounds.max.y ? undefined : clipY);
+  clipBounds = status?.bounds ?? null;
+  if (!clipBounds) return;
+  const top = el<HTMLInputElement>('clip');
+  const bottom = el<HTMLInputElement>('clipMin');
+  top.addEventListener('input', () => setClip(clipMinY, Number(top.value)));
+  bottom.addEventListener('input', () => setClip(Number(bottom.value), clipY));
+  setClip(clipMinY, clipY);
 }
 
 function buildPresetButtons(): void {
@@ -675,7 +814,11 @@ function buildPresetButtons(): void {
 // ---------------------------------------------------------------- picking (voxel DDA)
 
 function cellAt(x: number, y: number, z: number): number {
-  if (clipY !== undefined && y > clipY) return 0;
+  const box = clipBox();
+  if (box) {
+    if (x < box.min![0] || y < box.min![1] || z < box.min![2]) return 0;
+    if (x > box.max![0] || y > box.max![1] || z > box.max![2]) return 0;
+  }
   const cells = chunks.get(chunkKey(x >> 4, y >> 4, z >> 4));
   return cells ? cells[(((y & 15) << 4) + (z & 15)) * 16 + (x & 15)] : 0;
 }
@@ -748,18 +891,463 @@ function setupPicking(): void {
     if (downAt && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return; // a drag, not a click
     const hit = pick(e.clientX, e.clientY);
     if (!hit) return;
+    if (e.shiftKey) {
+      selectAt(hit);
+      return;
+    }
     const text = `${hit.x}, ${hit.y}, ${hit.z}`;
-    const box = el('message');
     navigator.clipboard
       .writeText(text)
-      .then(() => {
-        box.style.display = 'block';
-        box.textContent = `Copied: ${text}`;
-        setTimeout(() => {
-          box.style.display = 'none';
-        }, 1500);
-      })
-      .catch(() => {});
+      .then(() => showMessage(`Copied: ${text}`, 1500))
+      .catch(() => showMessage(text, 3000));
+  });
+}
+
+// ---------------------------------------------------------------- highlight
+
+let highlightPatterns: string[] = highlightParams;
+let highlightKey = '';
+
+function disposeGroup(group: THREE.Group): void {
+  for (const child of [...group.children]) {
+    group.remove(child);
+    child.traverse((o) => {
+      const obj = o as THREE.Mesh;
+      obj.geometry?.dispose();
+      const material = obj.material as THREE.Material | THREE.Material[] | undefined;
+      for (const m of Array.isArray(material) ? material : material ? [material] : []) {
+        (m as THREE.SpriteMaterial).map?.dispose();
+        m.dispose();
+      }
+    });
+  }
+  needsRender = true;
+}
+
+/** Edges of unit boxes at the given cells, slightly inflated so they sit outside the block faces. */
+function boxEdges(cells: number[], color: number, inflate = 0.03): THREE.LineSegments {
+  const lo = -inflate;
+  const hi = 1 + inflate;
+  const corners = [
+    [lo, lo, lo], [hi, lo, lo], [hi, lo, hi], [lo, lo, hi],
+    [lo, hi, lo], [hi, hi, lo], [hi, hi, hi], [lo, hi, hi]
+  ];
+  const edges = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+  const positions = new Float32Array((cells.length / 3) * 24 * 3);
+  let o = 0;
+  for (let i = 0; i < cells.length; i += 3) {
+    for (const [a, b] of edges) {
+      for (const c of [corners[a], corners[b]]) {
+        positions[o++] = cells[i] + c[0];
+        positions[o++] = cells[i + 1] + c[1];
+        positions[o++] = cells[i + 2] + c[2];
+      }
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const lines = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color, depthTest: false, transparent: true }));
+  lines.renderOrder = 20;
+  return lines;
+}
+
+async function syncHighlight(force = false): Promise<void> {
+  const key = `${revision}|${highlightPatterns.join('\n')}|${focusParam ?? ''}`;
+  if (!force && key === highlightKey) return;
+  highlightKey = key;
+  disposeGroup(highlightGroup);
+  const count = el('highlightCount');
+  if (highlightPatterns.length === 0) {
+    count.textContent = '';
+    return;
+  }
+  const q = new URLSearchParams();
+  if (projectParam) q.set('project', projectParam);
+  for (const h of highlightPatterns) q.append('match', h);
+  if (focusParam) q.set('focus', focusParam);
+  let data: { positions: number[]; total: number };
+  try {
+    data = await getJson(`/api/highlight?${q.toString()}`);
+  } catch (err) {
+    count.textContent = err instanceof Error ? err.message : String(err);
+    return;
+  }
+  const shown = data.positions.length / 3;
+  count.textContent = data.total === shown ? `${data.total} found` : `${data.total} found, ${shown} shown`;
+  if (shown === 0) return;
+  highlightGroup.add(boxEdges(data.positions, 0xff2bd6));
+  // Points stay visible when the boxes are too small to see from far away.
+  const centers = new Float32Array(data.positions.length);
+  for (let i = 0; i < data.positions.length; i++) centers[i] = data.positions[i] + 0.5;
+  const pointsGeometry = new THREE.BufferGeometry();
+  pointsGeometry.setAttribute('position', new THREE.BufferAttribute(centers, 3));
+  const points = new THREE.Points(
+    pointsGeometry,
+    new THREE.PointsMaterial({ color: 0xff2bd6, size: 7, sizeAttenuation: false, depthTest: false, transparent: true })
+  );
+  points.renderOrder = 21;
+  highlightGroup.add(points);
+  needsRender = true;
+}
+
+function setupHighlight(): void {
+  const input = el<HTMLInputElement>('highlight');
+  input.value = highlightPatterns.join(', ');
+  input.addEventListener('change', () => {
+    highlightPatterns = input.value
+      .split(/,(?![^[]*\])/)
+      .map((h) => h.trim())
+      .filter((h) => h !== '');
+    void syncHighlight(true);
+  });
+}
+
+// ---------------------------------------------------------------- grid, labels and compass
+
+let gridOn = gridParam;
+let guidesKey = '';
+const guideLabels: THREE.Group[] = [];
+
+/**
+ * Shows the x and z labels on the box edges nearest the camera (so they are not drawn over the
+ * build) and the y labels on the two vertical edges at the left and right of the silhouette.
+ */
+function updateGuideLabels(): void {
+  if (guideLabels.length === 0) return;
+  const bounds = visibleBounds();
+  if (!bounds) return;
+  const cx = (bounds.min.x + bounds.max.x + 1) / 2;
+  const cz = (bounds.min.z + bounds.max.z + 1) / 2;
+  const p = camera.position;
+  // Ties (top view) go to the south and east edges: the bottom and right of the screen.
+  const nearZ = p.z >= cz - 1e-6 ? 'x@hi' : 'x@lo';
+  const nearX = p.x >= cx - 1e-6 ? 'z@hi' : 'z@lo';
+  // The vertical edges at the far left and right of the screen.
+  const screenX: [string, number][] = [];
+  for (const [x, z] of [[bounds.min.x, bounds.min.z], [bounds.min.x, bounds.max.z + 1], [bounds.max.x + 1, bounds.min.z], [bounds.max.x + 1, bounds.max.z + 1]]) {
+    screenX.push([`y@${x},${z}`, new THREE.Vector3(x, bounds.min.y, z).project(camera).x]);
+  }
+  screenX.sort((a, b) => a[1] - b[1]);
+  // Looking straight down, every vertical edge is a single point: height labels would just pile up.
+  const down = camera.getWorldDirection(new THREE.Vector3()).y < -0.95;
+  const sides = down ? new Set<string>() : new Set([screenX[0][0], screenX[screenX.length - 1][0]]);
+  // Non-attenuated sprites are sized in world units under an orthographic camera: scale them to the view.
+  const k = camera instanceof THREE.OrthographicCamera ? (camera.top - camera.bottom) / (2 * Math.tan((25 * Math.PI) / 180)) : 1;
+  for (const group of guideLabels) {
+    const edge = group.userData.edge as string;
+    group.visible = edge === nearZ || edge === nearX || sides.has(edge);
+    for (const sprite of group.children) sprite.scale.set(LABEL_SIZE * k * (sprite.userData.aspect as number), LABEL_SIZE * k, 1);
+  }
+}
+
+/** A step from 1, 2, 4, 8, 16... that puts at most `max` labels along `length` blocks. */
+function niceStep(length: number, max = 10): number {
+  let step = 1;
+  while (length / step > max) step *= 2;
+  return step;
+}
+
+/** Height of a coordinate label as a fraction of the viewport height (labels keep their size on screen). */
+const LABEL_SIZE = 0.032;
+
+function label(text: string, at: THREE.Vector3, color = '#ffffff'): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  const font = 'bold 40px system-ui, sans-serif';
+  const ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
+  ctx.font = font;
+  const width = Math.ceil(ctx.measureText(text).width) + 20;
+  canvas.width = width;
+  canvas.height = 56;
+  ctx.font = font;
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, width, 56);
+  ctx.fillStyle = color;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 10, 29);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.NoColorSpace;
+  const sprite = new THREE.Sprite(
+    new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true, sizeAttenuation: false })
+  );
+  sprite.userData.aspect = width / 56;
+  sprite.scale.set(LABEL_SIZE * sprite.userData.aspect, LABEL_SIZE, 1);
+  sprite.position.copy(at);
+  sprite.renderOrder = 30;
+  return sprite;
+}
+
+/** Bounding box, a ground grid and coordinate labels every few blocks along its edges. */
+function buildGuides(): void {
+  const bounds = visibleBounds();
+  const key = gridOn && bounds ? JSON.stringify(bounds) : 'off';
+  if (key === guidesKey) return;
+  guidesKey = key;
+  disposeGroup(guideGroup);
+  if (!gridOn || !bounds) return;
+  const lo = new THREE.Vector3(bounds.min.x, bounds.min.y, bounds.min.z);
+  const hi = new THREE.Vector3(bounds.max.x + 1, bounds.max.y + 1, bounds.max.z + 1);
+  const size = hi.clone().sub(lo);
+  const step = niceStep(Math.max(size.x, size.z));
+
+  const box = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(size.x, size.y, size.z)),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, depthTest: false })
+  );
+  box.position.copy(lo.clone().add(hi).multiplyScalar(0.5));
+  box.renderOrder = 25;
+  guideGroup.add(box);
+
+  // Ground grid lines on multiples of the step, at the bottom of the box.
+  const grid: number[] = [];
+  const y = lo.y + 0.02;
+  for (let x = Math.ceil(lo.x / step) * step; x <= hi.x; x += step) grid.push(x, y, lo.z, x, y, hi.z);
+  for (let z = Math.ceil(lo.z / step) * step; z <= hi.z; z += step) grid.push(lo.x, y, z, hi.x, y, z);
+  const gridGeometry = new THREE.BufferGeometry();
+  gridGeometry.setAttribute('position', new THREE.Float32BufferAttribute(grid, 3));
+  const gridLines = new THREE.LineSegments(gridGeometry, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.25 }));
+  guideGroup.add(gridLines);
+
+  // Labels name block coordinates (the block starting at that line). Each axis gets labels on
+  // several edges; updateGuideLabels shows only the ones in front of and beside the build.
+  guideLabels.length = 0;
+  const addLabels = (edge: string, items: THREE.Sprite[]) => {
+    const group = new THREE.Group();
+    group.userData.edge = edge;
+    for (const item of items) group.add(item);
+    guideGroup.add(group);
+    guideLabels.push(group);
+  };
+  const xs: number[] = [];
+  for (let x = Math.ceil(lo.x / step) * step; x < hi.x; x += step) xs.push(x);
+  const zs: number[] = [];
+  for (let z = Math.ceil(lo.z / step) * step; z < hi.z; z += step) zs.push(z);
+  // Few height labels, and none at the bottom corner where the x and z labels already sit.
+  // At least as far apart as the x/z labels, which are known not to overlap on screen.
+  const yStep = Math.max(niceStep(size.y, 4), step);
+  const ys: number[] = [];
+  for (let yy = Math.floor(lo.y / yStep) * yStep + yStep; yy < hi.y; yy += yStep) ys.push(yy);
+  const gap = Math.max(0.5, step * 0.25);
+  for (const [edge, z] of [['x@lo', lo.z - gap], ['x@hi', hi.z + gap]] as const) {
+    addLabels(edge, xs.map((x) => label(`x${x}`, new THREE.Vector3(x + 0.5, lo.y, z), '#ff9a9a')));
+  }
+  for (const [edge, x] of [['z@lo', lo.x - gap], ['z@hi', hi.x + gap]] as const) {
+    addLabels(edge, zs.map((z) => label(`z${z}`, new THREE.Vector3(x, lo.y, z + 0.5), '#9ac0ff')));
+  }
+  for (const [cx, cz] of [[lo.x, lo.z], [lo.x, hi.z], [hi.x, lo.z], [hi.x, hi.z]]) {
+    addLabels(`y@${cx},${cz}`, ys.map((y) => label(`y${y}`, new THREE.Vector3(cx, y + 0.5, cz), '#9aff9a')));
+  }
+  updateGuideLabels();
+  needsRender = true;
+}
+
+/** Points the compass needle at north (-Z) as seen on screen. */
+function updateCompass(): void {
+  const compass = el('compass');
+  compass.style.display = gridOn ? 'block' : 'none';
+  if (!gridOn || !controls) return;
+  const target = controls.target.clone();
+  const a = target.clone().project(camera);
+  const b = target.clone().add(new THREE.Vector3(0, 0, -1)).project(camera);
+  const { w, h } = viewportSize();
+  const dx = (b.x - a.x) * w;
+  const dy = -(b.y - a.y) * h;
+  if (Math.hypot(dx, dy) < 1e-6) return; // looking straight along north: keep the last angle
+  const angle = Math.atan2(dx, -dy);
+  (compass.firstElementChild as HTMLElement).style.transform = `rotate(${angle}rad)`;
+}
+
+function setGrid(on: boolean): void {
+  gridOn = on;
+  el<HTMLInputElement>('gridToggle').checked = on;
+  buildGuides();
+  needsRender = true;
+}
+
+// ---------------------------------------------------------------- selection
+
+let selectionStart: Vec | null = null;
+
+function showMessage(text: string, ms = 0): void {
+  const box = el('message');
+  box.style.display = 'block';
+  box.textContent = text;
+  if (ms > 0) {
+    setTimeout(() => {
+      if (box.textContent === text) box.style.display = 'none';
+    }, ms);
+  }
+}
+
+function clearSelection(): void {
+  selectionStart = null;
+  disposeGroup(selectionGroup);
+}
+
+function drawSelection(a: Vec, b: Vec): void {
+  disposeGroup(selectionGroup);
+  const lo = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), z: Math.min(a.z, b.z) };
+  const hi = { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y), z: Math.max(a.z, b.z) };
+  const sx = hi.x - lo.x + 1;
+  const sy = hi.y - lo.y + 1;
+  const sz = hi.z - lo.z + 1;
+  const box = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(sx + 0.06, sy + 0.06, sz + 0.06)),
+    new THREE.LineBasicMaterial({ color: 0x3df2ff, depthTest: false, transparent: true })
+  );
+  box.position.set(lo.x + sx / 2, lo.y + sy / 2, lo.z + sz / 2);
+  box.renderOrder = 22;
+  selectionGroup.add(box);
+  const fill = new THREE.Mesh(
+    new THREE.BoxGeometry(sx + 0.04, sy + 0.04, sz + 0.04),
+    new THREE.MeshBasicMaterial({ color: 0x3df2ff, transparent: true, opacity: 0.12, depthWrite: false })
+  );
+  fill.position.copy(box.position);
+  selectionGroup.add(fill);
+  needsRender = true;
+}
+
+function selectAt(hit: Vec): void {
+  if (!selectionStart) {
+    selectionStart = hit;
+    drawSelection(hit, hit);
+    showMessage(`Selection from (${hit.x}, ${hit.y}, ${hit.z}): shift+click the opposite corner`);
+    return;
+  }
+  const a = selectionStart;
+  selectionStart = null;
+  drawSelection(a, hit);
+  const from = { x: Math.min(a.x, hit.x), y: Math.min(a.y, hit.y), z: Math.min(a.z, hit.z) };
+  const to = { x: Math.max(a.x, hit.x), y: Math.max(a.y, hit.y), z: Math.max(a.z, hit.z) };
+  const size = [to.x - from.x + 1, to.y - from.y + 1, to.z - from.z + 1];
+  const json = JSON.stringify({ from, to });
+  const text = `${size.join(' x ')} (${size[0] * size[1] * size[2]} cells) ${json}`;
+  navigator.clipboard
+    .writeText(json)
+    .then(() => showMessage(`Copied ${text}`))
+    .catch(() => showMessage(text));
+}
+
+// ---------------------------------------------------------------- keyboard, screenshot, help
+
+function saveScreenshot(): void {
+  if (!renderer) return;
+  needsRender = true;
+  renderFrame();
+  renderer.domElement.toBlob((blob) => {
+    if (!blob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${status?.project ?? 'build'}-${currentView}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }, 'image/png');
+}
+
+function toggleHelp(open?: boolean): void {
+  el('help').classList.toggle('open', open ?? !el('help').classList.contains('open'));
+}
+
+function setAo(on: boolean): void {
+  aoOn = on;
+  el<HTMLInputElement>('aoToggle').checked = on;
+  remeshForClip();
+}
+
+const walkKeys: WalkKeys = { forward: false, back: false, left: false, right: false, up: false, down: false };
+let walkFast = false;
+
+function stopWalking(): void {
+  for (const k of Object.keys(walkKeys) as (keyof WalkKeys)[]) walkKeys[k] = false;
+  walkFast = false;
+}
+
+/** Moves the camera and the orbit target together while WASD/Q/E are held. */
+function walkStep(dt: number): void {
+  if (!controls || !Object.values(walkKeys).some(Boolean)) return;
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  const reach =
+    camera instanceof THREE.OrthographicCamera
+      ? (camera.top - camera.bottom) / camera.zoom
+      : camera.position.distanceTo(controls.target);
+  const [dx, dy, dz] = walkDelta(
+    [dir.x, dir.y, dir.z],
+    [camera.up.x, camera.up.y, camera.up.z],
+    walkKeys,
+    walkSpeed(reach, walkFast) * dt
+  );
+  if (dx === 0 && dy === 0 && dz === 0) return;
+  const d = new THREE.Vector3(dx, dy, dz);
+  camera.position.add(d);
+  controls.target.add(d);
+  controls.update();
+  needsRender = true;
+}
+
+function setupControls(): void {
+  el<HTMLInputElement>('gridToggle').checked = gridOn;
+  el<HTMLInputElement>('gridToggle').addEventListener('change', (e) => setGrid((e.target as HTMLInputElement).checked));
+  el<HTMLInputElement>('aoToggle').checked = aoOn;
+  el<HTMLInputElement>('aoToggle').addEventListener('change', (e) => setAo((e.target as HTMLInputElement).checked));
+  el('shot').addEventListener('click', saveScreenshot);
+  el('helpButton').addEventListener('click', () => toggleHelp());
+  el('help').addEventListener('click', () => toggleHelp(false));
+
+  window.addEventListener('keydown', (e) => {
+    const target = e.target as HTMLElement;
+    if (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'number')) {
+      if (e.key === 'Escape') target.blur();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Shift') walkFast = true;
+    const walk = walkKeyOf(e.code);
+    if (walk) {
+      e.preventDefault();
+      walkKeys[walk] = true;
+      return;
+    }
+    const b = clipBounds;
+    if (e.key >= '1' && e.key <= '9') {
+      applyView(VIEW_PRESETS[Number(e.key) - 1]);
+    } else if (e.key === 'f' || e.key === 'F') {
+      applyView(currentView);
+    } else if (e.key === 'o' || e.key === 'O') {
+      el('ortho').click();
+    } else if (e.key === 'g' || e.key === 'G') {
+      setGrid(!gridOn);
+    } else if (e.key === 'l' || e.key === 'L') {
+      setAo(!aoOn);
+    } else if (e.key === 'm' || e.key === 'M') {
+      el<HTMLInputElement>('markersToggle').click();
+    } else if (e.key === 'p' || e.key === 'P') {
+      saveScreenshot();
+    } else if (e.key === 'h' || e.key === 'H') {
+      e.preventDefault();
+      el<HTMLInputElement>('highlight').focus();
+    } else if ((e.key === '[' || e.key === '{') && b) {
+      if (e.shiftKey) setClip((clipMinY ?? b.min.y) - 1, clipY);
+      else setClip(clipMinY, (clipY ?? b.max.y) - 1);
+    } else if ((e.key === ']' || e.key === '}') && b) {
+      if (e.shiftKey) setClip((clipMinY ?? b.min.y) + 1, clipY);
+      else setClip(clipMinY, (clipY ?? b.max.y) + 1);
+    } else if (e.key === '?') {
+      toggleHelp();
+    } else if (e.key === 'Escape') {
+      clearSelection();
+      toggleHelp(false);
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.key === 'Shift') walkFast = false;
+    const walk = walkKeyOf(e.code);
+    if (walk) walkKeys[walk] = false;
+  });
+  // Key-ups are lost while the window is unfocused; stop instead of walking forever.
+  window.addEventListener('blur', stopWalking);
+  // Focusing a text box (H) stops walking too: its key-ups still arrive, but new key-downs are typing.
+  window.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (t instanceof HTMLInputElement && (t.type === 'text' || t.type === 'number')) stopWalking();
   });
 }
 
@@ -781,10 +1369,15 @@ async function main(): Promise<void> {
   if (!renderer) return;
   buildPresetButtons();
   setupMarkerToggle();
+  setupHighlight();
+  setupControls();
   setupPicking();
   startWorkers();
   window.addEventListener('resize', resize);
-  const loop = () => {
+  let lastFrame = performance.now();
+  const loop = (now: number) => {
+    walkStep(Math.min(0.1, Math.max(0, (now - lastFrame) / 1000)));
+    lastFrame = now;
     if (renderFrame()) stats();
     requestAnimationFrame(loop);
   };
@@ -793,6 +1386,7 @@ async function main(): Promise<void> {
   try {
     await sync();
     applyView(initialView);
+    buildGuides();
     resize();
     await meshesIdle();
     needsRender = true;

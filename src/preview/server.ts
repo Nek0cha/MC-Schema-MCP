@@ -14,6 +14,7 @@ import { encodeChunks, type ChunkRecord } from './chunk-codec.js';
 import { DisplayPalette } from './display-palette.js';
 import type { ModelSource } from './models/types.js';
 import { buildViewerHtml } from './viewer-html.js';
+import { findBlocks, parseHighlightPattern } from './highlight.js';
 import { buildViewer3dHtml } from './viewer3d-html.js';
 
 export interface PreviewServerOptions {
@@ -211,6 +212,10 @@ export class PreviewServer {
       this.handleApiMarkers(url, res);
       return;
     }
+    if (path === '/api/highlight') {
+      this.handleApiHighlight(url, res);
+      return;
+    }
     if (path === '/api/palette') {
       this.handleApiPalette(url, res);
       return;
@@ -327,6 +332,22 @@ export class PreviewServer {
     const project = this.projectFor(url, res);
     if (!project) return;
     this.json(res, { map: project.mapSettings, markers: project.getMarkers() });
+  }
+
+  /** Positions of the blocks matching every `match` parameter, optionally inside `focus` (no margin). */
+  private handleApiHighlight(url: URL, res: ServerResponse): void {
+    const project = this.projectFor(url, res);
+    if (!project) return;
+    let matchers;
+    try {
+      matchers = url.searchParams.getAll('match').map(parseHighlightPattern);
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      return;
+    }
+    const box = parseFocus(url.searchParams.get('focus'), 0);
+    this.json(res, { revision: project.revision, ...findBlocks(project, matchers, box) });
   }
 
   private handleApiPalette(url: URL, res: ServerResponse): void {
