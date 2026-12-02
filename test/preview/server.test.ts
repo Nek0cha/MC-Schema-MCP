@@ -279,6 +279,23 @@ describe('PreviewServer 3D API', () => {
     expect((await fetch(`http://127.0.0.1:${port}/api/markers?project=nope`)).status).toBe(404);
   });
 
+  it('serves highlighted block positions from /api/highlight, inside focus when given', async () => {
+    const manager = new ProjectManager();
+    const p = manager.createProject('demo');
+    p.setBlock({ x: 1, y: 2, z: 3 }, { id: 'minecraft:lantern' });
+    p.setBlock({ x: 40, y: 2, z: 3 }, { id: 'minecraft:soul_lantern' });
+    p.setBlock({ x: 0, y: 0, z: 0 }, stone);
+    const port = await start(manager);
+    const all = await (await fetch(`http://127.0.0.1:${port}/api/highlight?match=*lantern`)).json();
+    expect(all.total).toBe(2);
+    expect(all.revision).toBe(p.revision);
+    const near = await (await fetch(`http://127.0.0.1:${port}/api/highlight?match=*lantern&focus=0,0,0,10,10,10`)).json();
+    expect(near).toMatchObject({ total: 1, positions: [1, 2, 3] });
+    const two = await (await fetch(`http://127.0.0.1:${port}/api/highlight?match=stone&match=lantern`)).json();
+    expect(two.total).toBe(2);
+    expect((await fetch(`http://127.0.0.1:${port}/api/highlight?match=[x=1]`)).status).toBe(400);
+  });
+
   it('returns 404 for status of an unknown project', async () => {
     const port = await start(new ProjectManager());
     expect((await fetch(`http://127.0.0.1:${port}/api/status?project=nope`)).status).toBe(404);

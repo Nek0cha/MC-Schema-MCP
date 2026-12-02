@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FACE_SHADE, meshChunk, type MeshInput } from '../../../src/preview/client/mesher.js';
+import { AO_LEVELS, FACE_SHADE, meshChunk, type MeshInput } from '../../../src/preview/client/mesher.js';
 import { bakeBlockState } from '../../../src/preview/models/bake.js';
 import type { BakedModel } from '../../../src/preview/models/types.js';
 import { fixtureSource } from '../models/fixture-source.js';
@@ -161,5 +161,88 @@ describe('meshChunk', () => {
       ratios.add((out.opaque.colors[i + 2] / out.opaque.colors[i]).toFixed(2));
     }
     expect([...ratios]).toEqual(['3.00']);
+  });
+
+  /** Brightness of each vertex of the up-facing quad of the cell at (x, y, z), keyed "x,z" in block-local corners. */
+  function topCorners(out: ReturnType<typeof meshChunk>, x: number, y: number, z: number): Record<string, number> {
+    const b = out.opaque;
+    const result: Record<string, number> = {};
+    for (let q = 0; q < b.positions.length / 12; q++) {
+      const vs = [0, 1, 2, 3].map((i) => q * 4 + i);
+      if (!vs.every((v) => b.positions[v * 3 + 1] === y + 1)) continue;
+      const xs = vs.map((v) => b.positions[v * 3]);
+      const zs = vs.map((v) => b.positions[v * 3 + 2]);
+      if (Math.min(...xs) !== x || Math.min(...zs) !== z) continue;
+      for (const v of vs) result[`${b.positions[v * 3] - x},${b.positions[v * 3 + 2] - z}`] = Math.round(b.colors[v * 3] * 100) / 100;
+    }
+    return result;
+  }
+
+  it('darkens the vertices of a floor next to a wall (ambient occlusion)', () => {
+    const cells = new Uint16Array(4096);
+    for (let x = 0; x < 3; x++) for (let z = 0; z < 3; z++) cells[idx(x, 0, z)] = STONE;
+    cells[idx(2, 1, 1)] = STONE; // a block standing on the floor, east of the centre cell
+    const corners = topCorners(meshChunk(input(cells)), 1, 0, 1);
+    // the centre cell's east edge touches the block: one occluding side each -> level 2
+    expect(corners['1,0']).toBe(AO_LEVELS[2]);
+    expect(corners['1,1']).toBe(AO_LEVELS[2]);
+    expect(corners['0,0']).toBe(1);
+    expect(corners['0,1']).toBe(1);
+  });
+
+  it('uses the darkest level in an inside corner and can be turned off', () => {
+    const cells = new Uint16Array(4096);
+    for (let x = 0; x < 3; x++) for (let z = 0; z < 3; z++) cells[idx(x, 0, z)] = STONE;
+    cells[idx(2, 1, 1)] = STONE;
+    cells[idx(1, 1, 2)] = STONE;
+    expect(topCorners(meshChunk(input(cells)), 1, 0, 1)['1,1']).toBe(AO_LEVELS[0]);
+    expect(topCorners(meshChunk(input(cells, { ao: false })), 1, 0, 1)['1,1']).toBe(1);
+  });
+
+  it('flips the quad diagonal toward a dark corner so it does not smear', () => {
+    const cells = new Uint16Array(4096);
+    cells[idx(1, 0, 1)] = STONE;
+    cells[idx(2, 1, 2)] = STONE; // only the south-east corner is occluded
+    const out = meshChunk(input(cells));
+    const corners = topCorners(out, 1, 0, 1);
+    expect(corners['1,1']).toBe(AO_LEVELS[2]);
+    // find the up quad and check its triangles do not share the dark vertex's diagonal
+    const b = out.opaque;
+    for (let q = 0; q < b.indices.length / 6; q++) {
+      const tri = [...b.indices.slice(q * 6, q * 6 + 6)];
+      const ys = tri.map((v) => b.positions[v * 3 + 1]);
+      if (!ys.every((v) => v === 1)) continue;
+      const dark = tri.find((v) => b.positions[v * 3] === 2 && b.positions[v * 3 + 2] === 2)!;
+      // the dark vertex appears in exactly one triangle: the split runs along the other diagonal
+      const count = tri.filter((v) => v === dark).length;
+      expect(count).toBe(1);
+    }
+  });
+
+  it('samples diagonal neighbour chunks for occlusion across chunk edges', () => {
+    const cells = new Uint16Array(4096);
+    cells[idx(15, 15, 15)] = STONE;
+    const corner = new Uint16Array(4096);
+    corner[idx(0, 0, 0)] = STONE; // at chunk offset (+1, +1, +1)
+    const lonely = topCorners(meshChunk(input(cells)), 15, 15, 15)['1,1'];
+    const shaded = topCorners(meshChunk(input(cells, { around: { '1,1,1': corner } })), 15, 15, 15)['1,1'];
+    expect(lonely).toBe(1);
+    expect(shaded).toBe(AO_LEVELS[2]);
+  });
+
+  it('draws only the cells inside the clip box, with cut faces on its sides', () => {
+    const cells = new Uint16Array(4096);
+    for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) cells[idx(x, y, 0)] = STONE;
+    const out = meshChunk(input(cells, { clip: { min: [1, 1, -100], max: [2, 2, 100] } }));
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < out.opaque.positions.length; i += 3) {
+      xs.push(out.opaque.positions[i]);
+      ys.push(out.opaque.positions[i + 1]);
+    }
+    expect([Math.min(...xs), Math.max(...xs)]).toEqual([1, 3]);
+    expect([Math.min(...ys), Math.max(...ys)]).toEqual([1, 3]);
+    // a 2x2x1 slab of stone: 2x2 front + 2x2 back + 4 cut edges of 2 quads each
+    expect(quadCount(out.opaque)).toBe(16);
   });
 });

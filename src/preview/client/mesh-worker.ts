@@ -61,9 +61,11 @@ scope.onmessage = (event) => {
       cz: msg.cz,
       cells: msg.cells,
       neighbors: msg.neighbors,
+      around: msg.around,
       models,
       cullGroups,
-      clipY: msg.clipY,
+      clip: msg.clip,
+      ao: msg.ao,
       uvRect: (texture) => rects[texture],
       tintColor: (tint) => TINTS[tint],
       fallback: { rect: white, color: (id) => colors[id] ?? [1, 1, 1] }
